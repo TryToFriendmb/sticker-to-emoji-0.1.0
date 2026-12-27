@@ -1,27 +1,20 @@
+
 import os
 import re
-import io
 import uuid
 import logging
-from urllib.parse import urlparse
 
 from aiohttp import web
-from PIL import Image
-
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import (
-    Message,
-    BufferedInputFile,
-    InputSticker
-)
+from aiogram.types import Message, InputSticker
 from aiogram.enums import StickerFormat, StickerType
 from aiogram.webhook.aiohttp_server import (
     SimpleRequestHandler,
     setup_application
 )
 
-# ---------------- CONFIG ----------------
+# ---------- SETTINGS ----------
 
 TOKEN = os.getenv("BOT_TOKEN")
 PORT = int(os.getenv("PORT", "10000"))
@@ -39,25 +32,9 @@ bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 
-# ---------------- IMAGE CONVERSION ----------------
+# ---------- HELPERS ----------
 
-def convert_image(data: bytes) -> bytes:
-    image = Image.open(io.BytesIO(data)).convert("RGBA")
-    image.thumbnail((100, 100), Image.Resampling.LANCZOS)
-
-    canvas = Image.new("RGBA", (100, 100), (0, 0, 0, 0))
-    x = (100 - image.width) // 2
-    y = (100 - image.height) // 2
-    canvas.alpha_composite(image, (x, y))
-
-    output = io.BytesIO()
-    canvas.save(output, format="PNG", optimize=True)
-    return output.getvalue()
-
-
-# ---------------- LINK PARSER ----------------
-
-def get_pack_name(text: str):
+def get_pack_name(text):
     match = re.search(
         r"(?:https?://)?t\.me/addstickers/([A-Za-z0-9_]+)",
         text
@@ -65,13 +42,38 @@ def get_pack_name(text: str):
     return match.group(1) if match else None
 
 
-# ---------------- BOT COMMANDS ----------------
+def get_format(sticker):
+    if sticker.is_video:
+        return StickerFormat.VIDEO
+    if sticker.is_animated:
+        return StickerFormat.ANIMATED
+    return StickerFormat.STATIC
+
+
+def make_set_name(pack_name, username):
+    prefix = re.sub(r"[^A-Za-z0-9]+", "_", pack_name)
+    prefix = re.sub(r"_+", "_", prefix).strip("_")
+
+    if not prefix or not prefix[0].isalpha():
+        prefix = "Emoji_" + prefix
+
+    unique = uuid.uuid4().hex[:6]
+    suffix = f"_{unique}_by_{username}"
+
+    prefix = prefix[:64 - len(suffix)].rstrip("_")
+
+    return prefix + suffix
+
+
+# ---------- COMMANDS ----------
 
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "Привет! Я превращаю обычные стикерпаки "
+        "Привет! Я превращаю стикерпаки "
         "в Telegram Custom Emoji.\n\n"
+        "Поддерживаются статические, "
+        "анимированные и видео-стикеры.\n\n"
         "Отправь ссылку на стикерпак."
     )
 
@@ -82,152 +84,142 @@ async def process_pack(message: Message):
 
     if not pack_name:
         await message.answer(
-            "Не вижу ссылку на стикерпак.\n"
-            "Пример: https://t.me/addstickers/Название"
+            "Отправь ссылку такого вида:\n"
+            "https://t.me/addstickers/Название"
         )
         return
 
     status = await message.answer("Получаю стикерпак...")
 
     try:
-        sticker_set = await bot.get_sticker_set(pack_name)
-
-        stickers = sticker_set.stickers
+        source = await bot.get_sticker_set(pack_name)
+        stickers = source.stickers
 
         if not stickers:
-            await status.edit_text("В этом паке нет стикеров.")
+            await status.edit_text("В наборе нет стикеров.")
             return
 
-        if len(stickers) > 200:
-            await status.edit_text(
-                "В паке больше 200 стикеров. "
-                "Telegram ограничивает emoji-паки 200 элементами."
-            )
-            return
+        total = len(stickers)
+        selected = stickers[:200]
+        skipped_limit = max(0, total - len(selected))
+
+        static_count = 0
+        animated_count = 0
+        video_count = 0
 
         prepared = []
 
         await status.edit_text(
-            f"Найдено стикеров: {len(stickers)}\n"
-            "Начинаю обработку..."
+            f"Найдено стикеров: {total}\n"
+            "Определяю форматы..."
         )
 
-        for index, sticker in enumerate(stickers, start=1):
+        for sticker in selected:
+            sticker_format = get_format(sticker)
 
-            # Первая версия поддерживает только статические стикеры
-            if sticker.is_animated or sticker.is_video:
-                continue
-
-            file_info = await bot.get_file(sticker.file_id)
-
-            if not file_info.file_path:
-                continue
-
-            downloaded = io.BytesIO()
-            await bot.download_file(
-                file_info.file_path,
-                destination=downloaded
-            )
-
-            try:
-                png_data = convert_image(downloaded.getvalue())
-            except Exception:
-                logger.exception("Image conversion failed")
-                continue
-
-            emoji = sticker.emoji or "🙂"
+            if sticker_format == StickerFormat.STATIC:
+                static_count += 1
+            elif sticker_format == StickerFormat.ANIMATED:
+                animated_count += 1
+            elif sticker_format == StickerFormat.VIDEO:
+                video_count += 1
 
             prepared.append(
                 InputSticker(
-                    sticker=BufferedInputFile(
-                        png_data,
-                        filename=f"emoji_{index}.png"
-                    ),
-                    format=StickerFormat.STATIC,
-                    emoji_list=[emoji]
+                    sticker=sticker.file_id,
+                    format=sticker_format,
+                    emoji_list=[sticker.emoji or "🙂"]
                 )
             )
 
-            await status.edit_text(
-                f"Обработано: {index}/{len(stickers)}"
-            )
-
         if not prepared:
-            await status.edit_text(
-                "Не удалось подготовить статические стикеры."
-            )
+            await status.edit_text("Не удалось подготовить стикеры.")
             return
 
         me = await bot.get_me()
         username = me.username
 
         if not username:
-            await status.edit_text("Не удалось определить username бота.")
+            await status.edit_text("У бота нет username.")
             return
 
-        suffix = f"_by_{username}"
-        unique = uuid.uuid4().hex[:6]
-
-        prefix = re.sub(
-            r"[^A-Za-z0-9_]",
-            "_",
-            pack_name
-        ).strip("_")
-
-        if not prefix or not prefix[0].isalpha():
-            prefix = "Emoji_" + prefix
-
-        available_length = 64 - len(suffix) - len(unique) - 1
-        prefix = prefix[:available_length].rstrip("_")
-
-        new_name = f"{prefix}_{unique}{suffix}"
-        title = f"{sticker_set.title[:52]} Emoji"
+        new_name = make_set_name(pack_name, username)
+        title = (source.title[:57] + " Emoji")[:64]
 
         owner_id = message.from_user.id
 
-        # Создаём набор первыми 50 эмодзи
+        await status.edit_text(
+            "Форматы определены!\n\n"
+            f"Статические: {static_count}\n"
+            f"Анимированные: {animated_count}\n"
+            f"Видео: {video_count}\n\n"
+            "Создаю Custom Emoji набор..."
+        )
+
+        # Создаём набор первыми 50 элементами
         await bot.create_new_sticker_set(
             user_id=owner_id,
             name=new_name,
-            title=title[:64],
+            title=title,
             stickers=prepared[:50],
             sticker_type=StickerType.CUSTOM_EMOJI
         )
 
-        # Добавляем оставшиеся эмодзи
+        added = min(50, len(prepared))
+        failed = 0
+
+        # Добавляем остальные элементы
         for index, sticker in enumerate(prepared[50:], start=51):
-            await bot.add_sticker_to_set(
-                user_id=owner_id,
-                name=new_name,
-                sticker=sticker
-            )
+            try:
+                await bot.add_sticker_to_set(
+                    user_id=owner_id,
+                    name=new_name,
+                    sticker=sticker
+                )
+                added += 1
+
+            except Exception:
+                failed += 1
+                logger.exception("Could not add sticker %s", index)
 
             if index % 10 == 0:
                 await status.edit_text(
-                    f"Создание emoji-пака: {index}/{len(prepared)}"
+                    f"Создание emoji-пака...\n"
+                    f"Добавлено: {added}/{len(prepared)}"
                 )
 
         link = f"https://t.me/addemoji/{new_name}"
 
-        await status.edit_text(
+        result = (
             "Готово!\n\n"
-            f"Исходных стикеров: {len(stickers)}\n"
-            f"Добавлено эмодзи: {len(prepared)}\n\n"
-            f"Твой новый Premium Emoji пак:\n{link}"
+            f"Всего в исходном паке: {total}\n"
+            f"Статические: {static_count}\n"
+            f"Анимированные: {animated_count}\n"
+            f"Видео: {video_count}\n\n"
+            f"Добавлено: {added}\n"
+            f"Ошибок добавления: {failed}\n"
         )
+
+        if skipped_limit:
+            result += f"Не обработано из-за лимита: {skipped_limit}\n"
+
+        result += f"\nТвой Custom Emoji пак:\n{link}"
+
+        await status.edit_text(result)
 
     except Exception as error:
         logger.exception("Pack processing failed")
+
         await status.edit_text(
-            "Произошла ошибка при обработке пака.\n"
-            f"Причина: {str(error)[:700]}"
+            "Ошибка обработки.\n\n"
+            f"{str(error)[:700]}"
         )
 
 
-# ---------------- WEBHOOK SERVER ----------------
+# ---------- WEBHOOK ----------
 
 async def health(request):
-    return web.Response(text="Sticker to Emoji Bot is running!")
+    return web.Response(text="Bot is running!")
 
 
 async def on_startup(app):

@@ -10,12 +10,16 @@ import tempfile
 from pathlib import Path
 
 from aiohttp import web
-from PIL import Image, ImageOps
+from PIL import Image
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, Command
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import Message, InputSticker, BufferedInputFile
 from aiogram.enums import StickerFormat, StickerType
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.webhook.aiohttp_server import (
     SimpleRequestHandler,
     setup_application
@@ -24,17 +28,28 @@ from aiogram.webhook.aiohttp_server import (
 TOKEN = os.getenv("BOT_TOKEN")
 PORT = int(os.getenv("PORT", "10000"))
 BASE_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", uuid.uuid4().hex)
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
 WEBHOOK_PATH = "/telegram/webhook"
 
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN is missing")
 
+if not WEBHOOK_SECRET:
+    raise RuntimeError("WEBHOOK_SECRET is missing")
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 bot = Bot(token=TOKEN)
-dp = Dispatcher()
+dp = Dispatcher(storage=MemoryStorage())
+
+
+class PackStates(StatesGroup):
+    waiting_title = State()
+    waiting_link = State()
+
+
+user_locks = {}
 
 
 def get_pack_name(text):
@@ -43,6 +58,17 @@ def get_pack_name(text):
         text
     )
     return match.group(1) if match else None
+
+
+def make_set_name(title, username):
+    prefix = re.sub(r"[^A-Za-z0-9]+", "_", title)
+    prefix = re.sub(r"_+", "_", prefix).strip("_")
+
+    if not prefix or not prefix[0].isalpha():
+        prefix = "Emoji_" + prefix
+
+    suffix = f"_{uuid.uuid4().hex[:8]}_by_{username}"
+    return prefix[:64 - len(suffix)].rstrip("_") + suffix
 
 
 def convert_static(data):
@@ -63,6 +89,9 @@ def validate_tgs(data):
     if len(data) > 64 * 1024:
         raise ValueError("TGS больше 64 КБ")
 
+    if not data.startswith(b"\x1f\x8b"):
+        raise ValueError("Файл не является корректным TGS")
+
     try:
         animation = json.loads(gzip.decompress(data))
     except Exception as exc:
@@ -71,18 +100,19 @@ def validate_tgs(data):
     width = animation.get("w")
     height = animation.get("h")
     fps = animation.get("fr", 0)
-    duration = (
-        animation.get("op", 0) - animation.get("ip", 0)
-    ) / fps if fps else 999
 
     if width != 512 or height != 512:
-        raise ValueError("У TGS неверный размер холста")
-
-    if duration > 3:
-        raise ValueError("Анимация TGS длиннее 3 секунд")
+        raise ValueError("Неверный размер холста TGS")
 
     if fps <= 0:
         raise ValueError("Некорректная частота кадров TGS")
+
+    duration = (
+        animation.get("op", 0) - animation.get("ip", 0)
+    ) / fps
+
+    if duration > 3:
+        raise ValueError("TGS длиннее 3 секунд")
 
     return data
 
@@ -91,7 +121,6 @@ async def convert_video(data):
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / "source.webm"
         output = Path(directory) / "emoji.webm"
-
         source.write_bytes(data)
 
         command = [
@@ -106,7 +135,7 @@ async def convert_video(data):
             "-c:v", "libvpx-vp9",
             "-deadline", "good",
             "-cpu-used", "5",
-            "-b:v", "500k",
+            "-b:v", "0",
             "-crf", "35",
             "-auto-alt-ref", "0",
             "-metadata:s:v:0", "alpha_mode=1",
@@ -123,16 +152,14 @@ async def convert_video(data):
 
         if process.returncode != 0 or not output.exists():
             raise ValueError(
-                "FFmpeg не смог обработать WEBM: "
-                + stderr.decode(errors="ignore")[-500:]
+                "Ошибка FFmpeg: "
+                + stderr.decode(errors="ignore")[-300:]
             )
 
         result = output.read_bytes()
 
         if len(result) > 256 * 1024:
-            raise ValueError(
-                "WEBM после сжатия больше 256 КБ"
-            )
+            raise ValueError("WEBM после сжатия больше 256 КБ")
 
         return result
 
@@ -150,6 +177,7 @@ async def prepare_sticker(sticker):
     )
 
     data = downloaded.getvalue()
+    emoji = sticker.emoji or "🙂"
 
     if sticker.is_video:
         converted = await convert_video(data)
@@ -158,8 +186,8 @@ async def prepare_sticker(sticker):
                 converted, filename="emoji.webm"
             ),
             format=StickerFormat.VIDEO,
-            emoji_list=[sticker.emoji or "🙂"]
-        )
+            emoji_list=[emoji]
+        ), "video"
 
     if sticker.is_animated:
         converted = validate_tgs(data)
@@ -168,8 +196,8 @@ async def prepare_sticker(sticker):
                 converted, filename="emoji.tgs"
             ),
             format=StickerFormat.ANIMATED,
-            emoji_list=[sticker.emoji or "🙂"]
-        )
+            emoji_list=[emoji]
+        ), "animated"
 
     converted = convert_static(data)
     return InputSticker(
@@ -177,42 +205,90 @@ async def prepare_sticker(sticker):
             converted, filename="emoji.webp"
         ),
         format=StickerFormat.STATIC,
-        emoji_list=[sticker.emoji or "🙂"]
-    )
+        emoji_list=[emoji]
+    ), "static"
 
 
-def make_set_name(pack_name, username):
-    prefix = re.sub(r"[^A-Za-z0-9]+", "_", pack_name)
-    prefix = re.sub(r"_+", "_", prefix).strip("_")
-
-    if not prefix or not prefix[0].isalpha():
-        prefix = "Emoji_" + prefix
-
-    suffix = f"_{uuid.uuid4().hex[:6]}_by_{username}"
-    return prefix[:64 - len(suffix)].rstrip("_") + suffix
+async def call_with_retry(action):
+    try:
+        return await action()
+    except TelegramRetryAfter as exc:
+        wait_time = int(exc.retry_after) + 1
+        logger.warning("Flood control: waiting %s seconds", wait_time)
+        await asyncio.sleep(wait_time)
+        return await action()
 
 
 @dp.message(CommandStart())
-async def start(message: Message):
+async def start(message: Message, state: FSMContext):
+    await state.clear()
     await message.answer(
-        "Привет! Я конвертирую стикерпаки в Custom Emoji.\n\n"
-        "Поддерживаются WEBP, TGS и WEBM.\n"
-        "Отправь ссылку на стикерпак."
+        "Привет! Я превращаю стикерпаки в Custom Emoji.\n\n"
+        "Сначала отправь название нового эмодзи-пака."
+    )
+    await state.set_state(PackStates.waiting_title)
+
+
+@dp.message(Command("cancel"))
+async def cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Создание отменено. Напиши /start для нового пака.")
+
+
+@dp.message(PackStates.waiting_title, F.text)
+async def receive_title(message: Message, state: FSMContext):
+    title = message.text.strip()
+
+    if not title or len(title) > 64:
+        await message.answer(
+            "Название должно содержать от 1 до 64 символов."
+        )
+        return
+
+    await state.update_data(pack_title=title)
+    await state.set_state(PackStates.waiting_link)
+
+    await message.answer(
+        f"Название: {title}\n\n"
+        "Теперь отправь ссылку на исходный стикерпак.\n"
+        "Например: https://t.me/addstickers/Название\n\n"
+        "Для отмены напиши /cancel."
     )
 
 
-@dp.message(F.text)
-async def process_pack(message: Message):
+@dp.message(PackStates.waiting_link, F.text)
+async def receive_link(message: Message, state: FSMContext):
     pack_name = get_pack_name(message.text)
 
     if not pack_name:
         await message.answer(
+            "Не вижу ссылку на стикерпак.\n"
             "Отправь ссылку вида:\n"
             "https://t.me/addstickers/Название"
         )
         return
 
-    status = await message.answer("Получаю стикерпак...")
+    data = await state.get_data()
+    title = data.get("pack_title", "Мои эмодзи")
+    await state.clear()
+
+    user_id = message.from_user.id
+
+    lock = user_locks.setdefault(user_id, asyncio.Lock())
+
+    if lock.locked():
+        await message.answer(
+            "Твоя предыдущая сборка ещё выполняется. "
+            "Дождись её завершения."
+        )
+        return
+
+    async with lock:
+        await process_pack(message, pack_name, title)
+
+
+async def process_pack(message, pack_name, title):
+    status = await message.answer("Получаю исходный стикерпак...")
 
     try:
         source = await bot.get_sticker_set(pack_name)
@@ -233,86 +309,101 @@ async def process_pack(message: Message):
 
         for index, sticker in enumerate(stickers, start=1):
             try:
-                if sticker.is_video:
-                    kind = "video"
-                elif sticker.is_animated:
-                    kind = "animated"
-                else:
-                    kind = "static"
-
-                item = await prepare_sticker(sticker)
+                item, kind = await prepare_sticker(sticker)
                 prepared.append(item)
                 counts[kind] += 1
 
             except Exception as exc:
                 logger.exception("Sticker %s failed", index)
-                errors.append(f"#{index}: {str(exc)[:120]}")
+                errors.append(f"#{index}: {str(exc)[:100]}")
 
             if index % 5 == 0:
                 await status.edit_text(
-                    f"Обработка: {index}/{len(stickers)}\n"
+                    f"Подготовка: {index}/{len(stickers)}\n"
                     f"Успешно: {len(prepared)}"
                 )
 
         if not prepared:
             await status.edit_text(
-                "Не удалось обработать ни одного стикера.\n\n"
-                + "\n".join(errors[:8])
+                "Не удалось подготовить ни одного стикера.\n\n"
+                + "\n".join(errors[:10])
             )
             return
 
         me = await bot.get_me()
-        name = make_set_name(pack_name, me.username)
-        title = (source.title[:57] + " Emoji")[:64]
+        name = make_set_name(title, me.username)
         owner_id = message.from_user.id
 
         await status.edit_text(
-            f"Обработано: {len(prepared)}\n"
-            "Создаю Custom Emoji набор..."
+            f"Подготовлено: {len(prepared)}\n"
+            "Создаю эмодзи-пак..."
         )
 
-        await bot.create_new_sticker_set(
-            user_id=owner_id,
-            name=name,
-            title=title,
-            stickers=prepared[:50],
-            sticker_type=StickerType.CUSTOM_EMOJI
-        )
-
-        added = min(50, len(prepared))
-
-        for index, item in enumerate(prepared[50:], start=51):
-            await bot.add_sticker_to_set(
+        # Создаём набор ровно один раз, с первым подготовленным стикером.
+        await call_with_retry(
+            lambda: bot.create_new_sticker_set(
                 user_id=owner_id,
                 name=name,
-                sticker=item
+                title=title,
+                stickers=[prepared[0]],
+                sticker_type=StickerType.CUSTOM_EMOJI
             )
-            added += 1
+        )
 
-            if index % 10 == 0:
+        added = 1
+
+        # Остальные стикеры добавляем в уже созданный набор.
+        for index, item in enumerate(prepared[1:], start=2):
+            try:
+                await asyncio.sleep(1.2)
+
+                await call_with_retry(
+                    lambda item=item: bot.add_sticker_to_set(
+                        user_id=owner_id,
+                        name=name,
+                        sticker=item
+                    )
+                )
+                added += 1
+
+            except Exception as exc:
+                logger.exception("Adding sticker %s failed", index)
+                errors.append(f"Добавление #{index}: {str(exc)[:100]}")
+
+            if index % 5 == 0:
                 await status.edit_text(
-                    f"Добавлено в набор: {added}/{len(prepared)}"
+                    f"Добавлено: {added}/{len(prepared)}"
                 )
 
         result = (
             "Готово!\n\n"
+            f"Название: {title}\n"
             f"Статические: {counts['static']}\n"
             f"Анимированные: {counts['animated']}\n"
             f"Видео: {counts['video']}\n"
             f"Добавлено: {added}\n"
-            f"Пропущено: {len(errors)}\n\n"
+            f"Ошибок: {len(errors)}\n\n"
             f"https://t.me/addemoji/{name}"
         )
 
         if errors:
-            result += "\n\nОшибки:\n" + "\n".join(errors[:8])
+            result += "\n\nПервые ошибки:\n" + "\n".join(errors[:10])
 
         await status.edit_text(result)
+
+    except TelegramRetryAfter as exc:
+        logger.exception("Telegram flood control")
+        await status.edit_text(
+            "Telegram временно ограничил запросы.\n"
+            f"Нужно подождать {exc.retry_after} секунд.\n"
+            "Не запускай сборку повторно до окончания ожидания."
+        )
 
     except Exception as exc:
         logger.exception("Pack processing failed")
         await status.edit_text(
-            f"Ошибка Telegram:\n{str(exc)[:700]}"
+            "Не удалось создать эмодзи-пак.\n\n"
+            f"Ошибка: {str(exc)[:600]}"
         )
 
 
@@ -336,6 +427,7 @@ async def on_shutdown(app):
 
 def main():
     app = web.Application()
+
     app.router.add_get("/", health)
 
     SimpleRequestHandler(
